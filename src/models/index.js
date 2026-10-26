@@ -34,6 +34,9 @@ const MarketDemand = require("./marketDemand");
 const FarmerSubscription = require("./farmerSubscription");
 const SubscriptionPayment = require("./subscriptionPayment");
 const SubscriptionPlan = require("./subscriptionPlan");
+const ProcurementItem = require("./procurementItem");
+const SettlementItem = require("./settlementItem");
+const ProcurementInventoryRelease = require("./procurementInventoryRelease");
 
 const db = {};
 
@@ -71,6 +74,9 @@ db.MarketDemand = MarketDemand;
 db.FarmerSubscription = FarmerSubscription;
 db.SubscriptionPayment = SubscriptionPayment;
 db.SubscriptionPlan = SubscriptionPlan;
+db.ProcurementItem = ProcurementItem;
+db.SettlementItem = SettlementItem;
+db.ProcurementInventoryRelease = ProcurementInventoryRelease;
 
 // One user -> one farmer profile
 User.hasOne(Farmer, { foreignKey: "user_id", as: "farmer", onDelete: "CASCADE"});
@@ -267,5 +273,28 @@ SubscriptionPayment.belongsTo(FarmerSubscription, { foreignKey: "subscription_id
 
 Farmer.hasMany(SubscriptionPayment, { foreignKey: "farmer_id", as: "subscription_payments" });
 SubscriptionPayment.belongsTo(Farmer, { foreignKey: "farmer_id", as: "farmer" });
+
+// ── Multi-product Procurement & Settlement Associations ──
+PickupDelivery.hasMany(ProcurementItem, { foreignKey: "delivery_id", as: "items", onDelete: "CASCADE" });
+ProcurementItem.belongsTo(PickupDelivery, { foreignKey: "delivery_id", as: "pickup_delivery" });
+
+Product.hasMany(ProcurementItem, { foreignKey: "product_id", as: "procurement_items" });
+ProcurementItem.belongsTo(Product, { foreignKey: "product_id", as: "product" });
+
+PickupDelivery.hasMany(SettlementItem, { foreignKey: "delivery_id", as: "settlement_items", onDelete: "CASCADE" });
+SettlementItem.belongsTo(PickupDelivery, { foreignKey: "delivery_id", as: "pickup_delivery" });
+
+ProcurementItem.hasMany(SettlementItem, { foreignKey: "procurement_item_id", as: "settlements", onDelete: "CASCADE" });
+SettlementItem.belongsTo(ProcurementItem, { foreignKey: "procurement_item_id", as: "procurement_item" });
+
+Product.hasMany(SettlementItem, { foreignKey: "product_id", as: "settlement_items" });
+SettlementItem.belongsTo(Product, { foreignKey: "product_id", as: "product" });
+
+// Inventory Release Tracking
+PickupDelivery.hasMany(ProcurementInventoryRelease, { foreignKey: "delivery_id", as: "inventory_releases", onDelete: "CASCADE" });
+ProcurementInventoryRelease.belongsTo(PickupDelivery, { foreignKey: "delivery_id", as: "pickup_delivery" });
+
+Inventory.hasMany(ProcurementInventoryRelease, { foreignKey: "inventory_id", as: "procurement_releases" });
+ProcurementInventoryRelease.belongsTo(Inventory, { foreignKey: "inventory_id", as: "inventory" });
 
 module.exports = db;

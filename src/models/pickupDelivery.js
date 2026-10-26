@@ -74,6 +74,7 @@ const PickupDelivery = sequelize.define(
 
     status: {
       type: DataTypes.ENUM(
+        "requested",
         "assigned",
         "accepted",
         "in_transit",
@@ -82,7 +83,7 @@ const PickupDelivery = sequelize.define(
         "failed",
         "cancelled"
       ),
-      defaultValue: "assigned",
+      defaultValue: "requested",
     },
 
     otp_code: DataTypes.STRING(4),
@@ -147,6 +148,72 @@ const PickupDelivery = sequelize.define(
     actual_distance_km: DataTypes.DECIMAL(8, 2),
     estimated_time_minutes: DataTypes.INTEGER,
     actual_time_minutes: DataTypes.INTEGER,
+
+    // ─── Procurement Locking & Holding Stage ───
+    is_procurement_locked: {
+      type: DataTypes.BOOLEAN,
+      defaultValue: false,
+      allowNull: false,
+    },
+    procurement_finalized_at: DataTypes.DATE,
+    procurement_finalized_by: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: { model: "users", key: "user_id" },
+    },
+    procurement_receipt_filename: {
+      type: DataTypes.STRING(255),
+      allowNull: true,
+    },
+    holding_status: {
+      type: DataTypes.ENUM("not_holding", "holding", "released"),
+      defaultValue: "not_holding",
+      allowNull: false,
+    },
+    inventory_released_at: DataTypes.DATE,
+    inventory_released_by: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: { model: "users", key: "user_id" },
+    },
+
+    // ─── Farmer Settlement & Payment Locking ───
+    payment_status: {
+      type: DataTypes.ENUM("unpaid", "paid", "fully_paid"),
+      defaultValue: "unpaid",
+      allowNull: false,
+    },
+    total_payable_amount: {
+      type: DataTypes.DECIMAL(12, 2),
+      allowNull: true,
+    },
+    payment_method: {
+      type: DataTypes.ENUM("bank_transfer", "upi", "cash", "cheque"),
+      allowNull: true,
+    },
+    transaction_id: {
+      type: DataTypes.STRING(100),
+      allowNull: true,
+    },
+    transaction_proof_filename: {
+      type: DataTypes.STRING(255),
+      allowNull: true,
+    },
+    is_payment_locked: {
+      type: DataTypes.BOOLEAN,
+      defaultValue: false,
+      allowNull: false,
+    },
+    payment_finalized_at: DataTypes.DATE,
+    payment_finalized_by: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      references: { model: "users", key: "user_id" },
+    },
+    payment_receipt_filename: {
+      type: DataTypes.STRING(255),
+      allowNull: true,
+    },
   },
   {
     tableName: "pickup_deliveries",
@@ -161,6 +228,8 @@ const PickupDelivery = sequelize.define(
       { name: "idx_status", fields: ["status"] },
       { name: "idx_scheduled_date", fields: ["scheduled_date"] },
       { name: "idx_delivery_number", fields: ["delivery_number"] },
+      { name: "idx_holding_status", fields: ["holding_status"] },
+      { name: "idx_payment_status", fields: ["payment_status"] },
     ],
   }
 );

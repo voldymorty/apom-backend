@@ -1,7 +1,7 @@
 const { Sequelize } = require("sequelize");
 
 const sequelize = new Sequelize(
-  process.env.DB_NAME || "apom_db",
+  process.env.DB_NAME || "apom",
   process.env.DB_USER || "root",
   process.env.DB_PASSWORD || "",
   {

@@ -97,6 +97,11 @@ const FarmerEarning = sequelize.define(
       { name: "idx_farmer", fields: ["farmer_id"] },
       { name: "idx_payment_status", fields: ["payment_status"] },
       { name: "idx_created_date", fields: ["created_at"] },
+      {
+        unique: true,
+        name: "uq_earning_pickup_delivery",
+        fields: ["pickup_delivery_id"],
+      },
     ],
   }
 );

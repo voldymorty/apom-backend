@@ -17,7 +17,12 @@ const {
   FarmerEarning,
   User,
   Product,
+  ProcurementItem,
+  SettlementItem,
 } = db;
+
+const { generateProcurementReceiptPDF } = require("../../utils/pdfGenerator");
+const { getProcurementReceiptPath } = require("../../utils/secureStorage");
 
 // ─────────────────────────────────────────────
 // Helper: generate delivery_number
@@ -189,13 +194,13 @@ exports.createPickupDelivery = async (req, res) => {
           scheduled_time_slot: scheduled_time_slot || null,
           expected_quantity_kg: expected_quantity_kg || null,
           delivery_notes: delivery_notes || null,
-          status: "assigned",
+          status: delivery_person_id ? "assigned" : "requested",
         },
         { transaction: t }
       );
 
-      // Update crop status → pickup_assigned
-      if (delivery_type === "pickup") {
+      // Update crop status → pickup_assigned if driver assigned on creation
+      if (delivery_type === "pickup" && delivery_person_id) {
         await FarmerCrop.update(
           { status: "pickup_assigned" },
           { where: { crop_id }, transaction: t }
@@ -206,9 +211,9 @@ exports.createPickupDelivery = async (req, res) => {
       await logStatusHistory(
         newTask.delivery_id,
         null,
-        "assigned",
+        newTask.status,
         req.user.user_id,
-        `${delivery_type === "pickup" ? "Pickup" : "Delivery"} task created by admin`,
+        `${delivery_type === "pickup" ? "Pickup" : "Delivery"} task created by admin${delivery_person_id ? "" : " (unassigned, requested)"}`,
         t
       );
 
@@ -412,6 +417,32 @@ exports.listPickupDeliveries = async (req, res) => {
             },
           ],
         },
+        {
+          model: ProcurementItem,
+          as: "items",
+          include: [
+            {
+              model: Product,
+              as: "product",
+              attributes: ["product_id", "product_name", "unit"],
+              required: false,
+            },
+          ],
+          required: false,
+        },
+        {
+          model: SettlementItem,
+          as: "settlement_items",
+          include: [
+            {
+              model: Product,
+              as: "product",
+              attributes: ["product_id", "product_name"],
+              required: false,
+            },
+          ],
+          required: false,
+        },
       ],
       order: [["created_at", "DESC"]],
       limit: limitNum,
@@ -436,7 +467,25 @@ exports.listPickupDeliveries = async (req, res) => {
           actual_quantity_kg: d.actual_quantity_kg,
           procurement_amount: d.procurement_amount,
           procurement_status: d.procurement_status,
+          is_procurement_locked: d.is_procurement_locked,
+          holding_status: d.holding_status,
+          payment_status: d.payment_status,
+          total_payable_amount: d.total_payable_amount,
+          payment_method: d.payment_method,
+          transaction_id: d.transaction_id,
+          transaction_proof_filename: d.transaction_proof_filename,
+          is_payment_locked: d.is_payment_locked,
+          payment_finalized_at: d.payment_finalized_at,
           final_procurement_amount: d.final_procurement_amount,
+          procurement_receipt_url: d.procurement_receipt_filename
+            ? `/api/secure-documents/procurement-receipt/${d.delivery_id}`
+            : null,
+          payment_receipt_url: d.payment_receipt_filename
+            ? `/api/secure-documents/payment-receipt/${d.delivery_id}`
+            : null,
+          transaction_proof_url: d.transaction_proof_filename
+            ? `/api/secure-documents/transaction-proof/${d.delivery_id}`
+            : null,
           pickup_address: d.pickup_address,
           delivery_address: d.delivery_address,
           delivery_person: d.delivery_person,
@@ -444,6 +493,8 @@ exports.listPickupDeliveries = async (req, res) => {
           vendor: d.vendor,
           order: d.order,
           crop: d.crop,
+          items: d.items,
+          settlement_items: d.settlement_items,
           created_at: d.created_at,
         })),
         pagination: {
@@ -524,6 +575,32 @@ exports.getPickupDeliveryById = async (req, res) => {
           required: false,
         },
         {
+          model: ProcurementItem,
+          as: "items",
+          include: [
+            {
+              model: Product,
+              as: "product",
+              attributes: ["product_id", "product_name", "unit"],
+              required: false,
+            },
+          ],
+          required: false,
+        },
+        {
+          model: SettlementItem,
+          as: "settlement_items",
+          include: [
+            {
+              model: Product,
+              as: "product",
+              attributes: ["product_id", "product_name", "unit"],
+              required: false,
+            },
+          ],
+          required: false,
+        },
+        {
           model: DeliveryStatusHistory,
           as: "status_history",
           include: [
@@ -543,10 +620,21 @@ exports.getPickupDeliveryById = async (req, res) => {
       return res.status(404).json({ success: false, message: "Pickup/delivery task not found" });
     }
 
+    const taskJson = task.toJSON();
+    taskJson.procurement_receipt_url = task.procurement_receipt_filename
+      ? `/api/secure-documents/procurement-receipt/${task.delivery_id}`
+      : null;
+    taskJson.payment_receipt_url = task.payment_receipt_filename
+      ? `/api/secure-documents/payment-receipt/${task.delivery_id}`
+      : null;
+    taskJson.transaction_proof_url = task.transaction_proof_filename
+      ? `/api/secure-documents/transaction-proof/${task.delivery_id}`
+      : null;
+
     return res.status(200).json({
       success: true,
       message: "Pickup/delivery task fetched successfully",
-      data: task,
+      data: taskJson,
     });
   } catch (error) {
     console.error("getPickupDeliveryById error:", error);
@@ -611,14 +699,25 @@ exports.assignDeliveryPersonnel = async (req, res) => {
       );
     }
 
-    // Log status reset if it was previously accepted/in_transit
-    if (isReassign && oldStatus !== "assigned") {
+    // Log status transition if status changed or reassigned
+    if (oldStatus !== "assigned") {
       await logStatusHistory(
         delivery_id,
         oldStatus,
         "assigned",
         req.user.user_id,
-        `Reassigned to delivery person ID ${delivery_person_id} — status reset to assigned`,
+        isReassign
+          ? `Reassigned to delivery person ID ${delivery_person_id} — status reset to assigned`
+          : `Assigned to delivery person ID ${delivery_person_id}`,
+        t
+      );
+    } else if (isReassign) {
+      await logStatusHistory(
+        delivery_id,
+        oldStatus,
+        "assigned",
+        req.user.user_id,
+        `Reassigned to delivery person ID ${delivery_person_id}`,
         t
       );
     }
@@ -711,7 +810,7 @@ exports.updatePickupDeliveryStatus = async (req, res) => {
     const { delivery_id } = req.params;
     const { status, remarks } = req.body;
 
-    const allowedStatuses = ["assigned", "accepted", "in_transit", "reached", "completed", "failed"];
+    const allowedStatuses = ["requested", "assigned", "accepted", "in_transit", "reached", "completed", "failed"];
 
     if (!status) {
       return res.status(400).json({ success: false, message: "status is required" });
@@ -733,8 +832,16 @@ exports.updatePickupDeliveryStatus = async (req, res) => {
       return res.status(409).json({ success: false, message: "Cannot update status of a cancelled task" });
     }
 
+    if (status === "assigned" && !task.delivery_person_id) {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot transition to 'assigned' without assigning a delivery person. Please use the assign endpoint.",
+      });
+    }
+
     // ── Status transition validation (admin can override but not backwards) ──
     const allowedTransitions = {
+      requested:  ["assigned", "failed"],
       assigned:   ["accepted", "in_transit", "reached", "completed", "failed"],
       accepted:   ["in_transit", "reached", "completed", "failed"],
       in_transit: ["reached", "completed", "failed"],
@@ -877,19 +984,34 @@ exports.finalizeProcurement = async (req, res) => {
   try {
     const { delivery_id } = req.params;
     const {
-      wastage_quantity_kg,
-      accepted_quantity_kg,   // legacy single-grade path (still supported)
-      final_procurement_amount, // legacy single-grade path (still supported)
+      items,                 // Preferred multi-product array: [{ item_id, wastage_quantity_kg, grade_breakdown: [{ grade, quantity_kg }] }]
+      wastage_quantity_kg,   // Fallback single-product
+      grade_breakdown,       // Fallback single-product: [{ grade, quantity_kg }]
+      splits,                // Legacy single-product alias
       procurement_remarks,
-      final_grade,            // legacy single-grade path (still supported)
-      splits,                  // NEW: [{ grade, quantity_kg, amount }, ...]
 
-      payment_status,
-      payment_date,
+      // Reject if client accidentally submits pricing
+      final_procurement_amount,
+      rate_per_kg,
+      price_per_kg,
       payment_method,
       transaction_id,
-      transaction_reference,
     } = req.body;
+
+    // ── Enforce Separation: Pricing not allowed in procurement finalization ──
+    if (
+      final_procurement_amount !== undefined ||
+      rate_per_kg !== undefined ||
+      price_per_kg !== undefined ||
+      payment_method !== undefined ||
+      transaction_id !== undefined
+    ) {
+      await t.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "Pricing and payment details are not permitted during procurement finalization. Finalize quantities, grades, and wastage only.",
+      });
+    }
 
     const task = await PickupDelivery.findByPk(delivery_id, {
       include: [
@@ -898,13 +1020,24 @@ exports.finalizeProcurement = async (req, res) => {
           as: "crop",
           include: [{ model: Product, as: "product" }],
         },
+        {
+          model: ProcurementItem,
+          as: "items",
+          include: [{ model: Product, as: "product" }],
+        },
+        {
+          model: Farmer,
+          as: "farmer",
+          include: [{ model: User, as: "user" }],
+        },
       ],
       transaction: t,
+      lock: t.LOCK.UPDATE,
     });
 
     if (!task) {
       await t.rollback();
-      return res.status(404).json({ success: false, message: "Pickup/delivery task not found" });
+      return res.status(404).json({ success: false, message: "Pickup task not found" });
     }
 
     if (task.delivery_type !== "pickup") {
@@ -920,316 +1053,234 @@ exports.finalizeProcurement = async (req, res) => {
       });
     }
 
-    if (task.procurement_status === "finalized") {
-      await t.rollback();
-      return res.status(409).json({ success: false, message: "Procurement is already finalized" });
-    }
-
-    if (task.procurement_status !== "pending_review") {
+    // ── Permanent Lock Safeguard ──
+    if (task.is_procurement_locked || task.procurement_status === "finalized") {
       await t.rollback();
       return res.status(409).json({
         success: false,
-        message: "No procurement data submitted by delivery person yet",
+        message: "Procurement is already finalized and permanently locked against editing",
       });
     }
 
-    const procuredQty = parseFloat(task.actual_quantity_kg || 0);
-    if (procuredQty <= 0) {
+    // ── Build & Validate Items ──
+    let taskItems = task.items || [];
+
+    // Fallback: If no procurement_items exist yet (legacy unmigrated task), create one on the fly
+    if (taskItems.length === 0 && task.crop_id) {
+      const fallbackItem = await ProcurementItem.create({
+        delivery_id: task.delivery_id,
+        product_id: task.crop.product_id,
+        requested_quantity_kg: task.expected_quantity_kg || 0,
+        collected_quantity_kg: task.actual_quantity_kg || 0,
+        wastage_quantity_kg: 0,
+        accepted_quantity_kg: task.actual_quantity_kg || 0,
+      }, { transaction: t });
+      taskItems = [fallbackItem];
+    }
+
+    if (taskItems.length === 0) {
       await t.rollback();
-      return res.status(400).json({ success: false, message: "Procured quantity is missing on this pickup" });
+      return res.status(400).json({ success: false, message: "No procurement items found for this task" });
     }
 
-    const wastage = parseFloat(wastage_quantity_kg || 0);
-    if (isNaN(wastage) || wastage < 0) {
-      await t.rollback();
-      return res.status(400).json({ success: false, message: "wastage_quantity_kg must be zero or greater" });
-    }
+    let totalAcceptedAcrossItems = 0;
+    let totalWastageAcrossItems = 0;
+    const updatedItemsForReceipt = [];
 
-    if (wastage > procuredQty) {
-      await t.rollback();
-      return res.status(400).json({
-        success: false,
-        message: "Wastage cannot exceed procured quantity",
-      });
-    }
-
-    if (!task.crop || !task.crop.product_id) {
-      await t.rollback();
-      return res.status(400).json({ success: false, message: "Linked crop/product not found for this pickup" });
-    }
-
-    const validStatuses = ["pending", "processing", "paid", "failed"];
-
-    if (
-      payment_status &&
-      !validStatuses.includes(payment_status)
-    ) {
-      await t.rollback();
-      return res.status(400).json({
-        success: false,
-        message: "Invalid payment_status",
-      });
-    }
-
-    const validMethods = [
-      "bank_transfer",
-      "upi",
-      "cash",
-      "cheque",
-    ];
-
-    if (
-      payment_method &&
-      !validMethods.includes(payment_method)
-    ) {
-      await t.rollback();
-      return res.status(400).json({
-        success: false,
-        message: "Invalid payment_method",
-      });
-    }
-
-    const productId = task.crop.product_id;
-    const now = new Date();
-    const availableAfterWastage = procuredQty - wastage;
-
-    // ── NEW: multi-grade split path vs legacy single-grade path ──
-    let normalizedSplits;
-
-    if (Array.isArray(splits) && splits.length > 0) {
-      let runningQty = 0;
-      normalizedSplits = [];
-
-      for (const s of splits) {
-        const g = s.grade;
-        const qty = parseFloat(s.quantity_kg);
-        const amt = parseFloat(s.amount);
-
-        if (!g) {
-          await t.rollback();
-          return res.status(400).json({ success: false, message: "Each split requires a grade" });
-        }
-        if (isNaN(qty) || qty <= 0) {
-          await t.rollback();
-          return res.status(400).json({ success: false, message: `Invalid quantity_kg for grade ${g}` });
-        }
-        if (isNaN(amt) || amt <= 0) {
-          await t.rollback();
-          return res.status(400).json({ success: false, message: `Invalid amount for grade ${g}` });
-        }
-
-        runningQty += qty;
-        normalizedSplits.push({ grade: g, quantity_kg: qty, amount: amt });
-      }
-
-      if (runningQty > availableAfterWastage + 0.001) {
-        await t.rollback();
-        return res.status(400).json({
-          success: false,
-          message: `Sum of split quantities (${runningQty} kg) exceeds available quantity after wastage (${availableAfterWastage} kg)`,
-        });
-      }
-    } else {
-      // Legacy single-grade path — unchanged behavior
-      let acceptedQty =
-        accepted_quantity_kg !== undefined && accepted_quantity_kg !== null
-          ? parseFloat(accepted_quantity_kg)
-          : availableAfterWastage;
-
-      if (isNaN(acceptedQty) || acceptedQty <= 0) {
-        await t.rollback();
-        return res.status(400).json({
-          success: false,
-          message: "accepted_quantity_kg must be greater than 0 after wastage removal",
-        });
-      }
-
-      const finalAmount = parseFloat(final_procurement_amount);
-      if (!final_procurement_amount || isNaN(finalAmount) || finalAmount <= 0) {
-        await t.rollback();
-        return res.status(400).json({
-          success: false,
-          message: "final_procurement_amount is required and must be greater than 0",
-        });
-      }
-
-      normalizedSplits = [
-        { grade: final_grade || task.crop.grade, quantity_kg: acceptedQty, amount: finalAmount },
-      ];
-    }
-
-    // ── Derive totals from splits (single source of truth from here on) ──
-    const acceptedQty = normalizedSplits.reduce((sum, s) => sum + s.quantity_kg, 0);
-    const finalAmount = normalizedSplits.reduce((sum, s) => sum + s.amount, 0);
-    const isMultiGrade = normalizedSplits.length > 1;
-    // NOTE: FarmerCrop.grade is a strict ENUM("A","B","C") column — it cannot
-    // hold a combined value like "mixed" or "A, B" without a migration.
-    // For multi-grade splits we leave the crop's grade field untouched;
-    // the authoritative breakdown lives in PickupDelivery.grade_splits.
-    const cropGrade = isMultiGrade ? null : normalizedSplits[0].grade;
-
-    await PickupDelivery.update(
-      {
-        wastage_quantity_kg: wastage,
-        accepted_quantity_kg: acceptedQty,
-        final_procurement_amount: finalAmount,
-        procurement_remarks: procurement_remarks || null,
-        procurement_status: "finalized",
-        finalized_at: now,
-        finalized_by: req.user.user_id,
-        grade_splits: normalizedSplits,
-      },
-      { where: { delivery_id }, transaction: t }
-    );
-
-    const cropUpdatePayload = { status: "picked_up" };
-    if (cropGrade) cropUpdatePayload.grade = cropGrade;
-
-    await FarmerCrop.update(
-      cropUpdatePayload,
-      {
-        where: { crop_id: task.crop_id },
-        transaction: t,
-      }
-    );
-
-    // ── Inventory + transaction log, once per grade split ──
-    for (const split of normalizedSplits) {
-      let inventory = await Inventory.findOne({
-        where: { product_id: productId, grade: split.grade },
-        transaction: t,
-        lock: t.LOCK.UPDATE,
-      });
-
-      const previousQty = inventory
-        ? parseFloat(inventory.available_quantity_kg)
-        : 0;
-      const newQty = previousQty + split.quantity_kg;
-
-      if (!inventory) {
-        inventory = await Inventory.create(
-          {
-            product_id: productId,
-            grade: split.grade,
-            available_quantity_kg: split.quantity_kg,
-            reserved_quantity_kg: 0,
-            last_restocked_at: now,
-          },
-          { transaction: t }
-        );
-      } else {
-        await Inventory.update(
-          {
-            available_quantity_kg: newQty,
-            last_restocked_at: now,
-          },
-          { where: { inventory_id: inventory.inventory_id }, transaction: t }
+    // Map submitted item reviews
+    for (const dbItem of taskItems) {
+      let itemReview = null;
+      if (Array.isArray(items) && items.length > 0) {
+        itemReview = items.find(
+          (it) =>
+            (it.item_id && Number(it.item_id) === Number(dbItem.item_id)) ||
+            (it.procurement_item_id && Number(it.procurement_item_id) === Number(dbItem.item_id)) ||
+            (it.product_id && Number(it.product_id) === Number(dbItem.product_id))
         );
       }
 
-      await InventoryTransaction.create(
-        {
-          inventory_id: inventory.inventory_id,
-          transaction_type: "stock_in",
-          quantity_kg: split.quantity_kg,
-          reference_type: "pickup",
-          reference_id: task.delivery_id,
-          previous_quantity: previousQty,
-          new_quantity: newQty,
-          performed_by: req.user.user_id,
-          remarks:
-            procurement_remarks ||
-            `Procurement finalized — Grade ${split.grade}, ${split.quantity_kg} kg accepted after ${wastage} kg wastage`,
-        },
-        { transaction: t }
+      const itemWastage = itemReview
+        ? parseFloat(itemReview.wastage_quantity_kg ?? 0)
+        : parseFloat(wastage_quantity_kg ?? 0);
+
+      const collected = parseFloat(
+        (itemReview && itemReview.collected_quantity_kg !== undefined ? itemReview.collected_quantity_kg : dbItem.collected_quantity_kg) ||
+        task.actual_quantity_kg ||
+        0
       );
+
+      if (isNaN(itemWastage) || itemWastage < 0) {
+        await t.rollback();
+        return res.status(400).json({ success: false, message: "Wastage must be zero or greater" });
+      }
+
+      if (itemWastage > collected) {
+        await t.rollback();
+        return res.status(400).json({
+          success: false,
+          message: `Wastage (${itemWastage} kg) cannot exceed collected quantity (${collected} kg) for item #${dbItem.item_id}`,
+        });
+      }
+
+      const accepted = parseFloat((collected - itemWastage).toFixed(2));
+
+      // Determine grade breakdown (pure quantities, NO monetary fields)
+      let rawSplits = (itemReview && itemReview.grade_breakdown) || grade_breakdown || splits;
+      while (typeof rawSplits === "string") {
+        try {
+          const parsed = JSON.parse(rawSplits);
+          if (parsed === rawSplits) break;
+          rawSplits = parsed;
+        } catch (e) {
+          break;
+        }
+      }
+      if (
+        (!rawSplits || !rawSplits.length) &&
+        itemReview &&
+        (itemReview.grade_a_quantity_kg !== undefined ||
+          itemReview.grade_b_quantity_kg !== undefined ||
+          itemReview.grade_c_quantity_kg !== undefined)
+      ) {
+        const splitsFromGrades = [];
+        const ga = parseFloat(itemReview.grade_a_quantity_kg || 0);
+        const gb = parseFloat(itemReview.grade_b_quantity_kg || 0);
+        const gc = parseFloat(itemReview.grade_c_quantity_kg || 0);
+        if (ga > 0) splitsFromGrades.push({ grade: "A", quantity_kg: ga });
+        if (gb > 0) splitsFromGrades.push({ grade: "B", quantity_kg: gb });
+        if (gc > 0) splitsFromGrades.push({ grade: "C", quantity_kg: gc });
+        rawSplits = splitsFromGrades;
+      }
+      let normalizedSplits = [];
+
+      if (Array.isArray(rawSplits) && rawSplits.length > 0) {
+        let runningSplitQty = 0;
+        for (const s of rawSplits) {
+          const g = (s.grade || "").toUpperCase();
+          const q = parseFloat(s.quantity_kg);
+          if (!["A", "B", "C"].includes(g)) {
+            await t.rollback();
+            return res.status(400).json({ success: false, message: `Invalid grade '${g}'. Allowed: A, B, C` });
+          }
+          if (isNaN(q) || q <= 0) {
+            await t.rollback();
+            return res.status(400).json({ success: false, message: `Invalid quantity for Grade ${g}` });
+          }
+          runningSplitQty += q;
+          normalizedSplits.push({ grade: g, quantity_kg: parseFloat(q.toFixed(2)) });
+        }
+
+        // Mathematical invariant: sum(splits) == accepted
+        if (Math.abs(runningSplitQty - accepted) > 0.01) {
+          await t.rollback();
+          return res.status(400).json({
+            success: false,
+            message: `Sum of grade quantities (${runningSplitQty} kg) must equal accepted quantity (${accepted} kg) for item #${dbItem.item_id}`,
+          });
+        }
+      } else {
+        // Single default grade A
+        normalizedSplits = [{ grade: "A", quantity_kg: accepted }];
+      }
+
+      await dbItem.update({
+        wastage_quantity_kg: itemWastage,
+        accepted_quantity_kg: accepted,
+        grade_breakdown: normalizedSplits,
+      }, { transaction: t });
+
+      totalAcceptedAcrossItems += accepted;
+      totalWastageAcrossItems += itemWastage;
+
+      dbItem.wastage_quantity_kg = itemWastage;
+      dbItem.accepted_quantity_kg = accepted;
+      dbItem.grade_breakdown = normalizedSplits;
+      updatedItemsForReceipt.push(dbItem);
     }
 
-    // ── FarmerEarning: single row, totals only (unchanged) ──
-    const pricePerKg = parseFloat((finalAmount / acceptedQty).toFixed(2));
-    await FarmerEarning.create(
-      {
-        farmer_id: task.farmer_id,
-        crop_id: task.crop_id,
-        pickup_delivery_id: task.delivery_id,
-        quantity_supplied_kg: acceptedQty,
-        price_per_kg: pricePerKg,
-        total_amount: finalAmount,
-        net_amount: finalAmount,
-        payment_status: payment_status || "pending",
-        payment_date: payment_date || null,
-        payment_method: payment_method || null,
-        transaction_id: transaction_id || null,
-        transaction_reference: transaction_reference || null,
-        remarks:
-          procurement_remarks ||
-          `Procurement finalized for pickup ${task.delivery_number}. Payment handled outside app.`,
-      },
-      { transaction: t }
-    );
+    const now = new Date();
+    const receiptFilename = `PRO_${task.delivery_number}.pdf`;
+    const receiptFullPath = getProcurementReceiptPath(receiptFilename);
 
-    await Farmer.increment(
-      { total_earnings: finalAmount },
-      {
-        where: { farmer_id: task.farmer_id },
-        transaction: t,
-      }
-    );
+    task.procurement_finalized_at = now;
+    task.holding_status = "holding"; // Quarantined in Product Holding Stage, NOT inventory
+
+    // ── Generate Pure Zero-Price Procurement PDF into private storage ──
+    await generateProcurementReceiptPDF(task, updatedItemsForReceipt, receiptFullPath);
+
+    // ── Lock Procurement Permanently ──
+    await task.update({
+      is_procurement_locked: true,
+      procurement_status: "finalized",
+      procurement_finalized_at: now,
+      procurement_finalized_by: req.user.user_id,
+      procurement_receipt_filename: receiptFilename,
+      holding_status: "holding",
+      payment_status: "unpaid",
+      accepted_quantity_kg: totalAcceptedAcrossItems,
+      wastage_quantity_kg: totalWastageAcrossItems,
+      procurement_remarks: procurement_remarks || null,
+      grade_splits: updatedItemsForReceipt[0]?.grade_breakdown || null,
+    }, { transaction: t });
+
+    // Update linked crop if any
+    if (task.crop_id) {
+      await FarmerCrop.update({ status: "picked_up" }, { where: { crop_id: task.crop_id }, transaction: t });
+    }
 
     await logStatusHistory(
       delivery_id,
       task.status,
       task.status,
       req.user.user_id,
-      `Procurement finalized — ${acceptedQty} kg to inventory across ${normalizedSplits.length} grade(s), final amount Rs.${finalAmount}`,
+      `Procurement finalized & locked: ${totalAcceptedAcrossItems} kg accepted, ${totalWastageAcrossItems} kg wastage. Placed in Product Holding Stage.`,
       t
     );
 
     await t.commit();
 
-    // Trigger notification to farmer asynchronously
+    // ── Notify Farmer Asynchronously ──
     (async () => {
       try {
-        const { sendNotification } = require("../../utils/notificationService");
-        if (task.farmer_id) {
-          const farmer = await Farmer.findByPk(task.farmer_id);
-          if (farmer && farmer.user_id) {
-            await sendNotification({
-              userId: farmer.user_id,
-              type: "order",
-              title: "🎉 Procurement Finalized",
-              message: `Your crop procurement has been finalized. Final Quantity: ${acceptedQty} kg. Amount: ₹${finalAmount}.`,
-              referenceType: "crop",
-              referenceId: task.crop_id,
-              priority: "high",
-              fcmData: {
-                screen: "pickup",
-                crop_id: String(task.crop_id),
-              },
-            });
-          }
+        if (task.farmer && task.farmer.user_id) {
+          const { sendNotification } = require("../../utils/notificationService");
+          await sendNotification({
+            userId: task.farmer.user_id,
+            type: "order",
+            title: "📋 Procurement Finalized",
+            message: `Your procurement #${task.delivery_number} has been inspected and finalized. Total Accepted: ${totalAcceptedAcrossItems} kg. Procurement Receipt is ready.`,
+            referenceType: "crop",
+            referenceId: task.crop_id,
+            priority: "high",
+            fcmData: {
+              screen: "order_detail",
+              delivery_id: String(task.delivery_id),
+            },
+          });
         }
       } catch (err) {
-        console.error("🔔 Error sending procurement finalized notification:", err);
+        console.error("🔔 Notification error:", err);
       }
     })();
 
     return res.status(200).json({
       success: true,
-      message: "Procurement finalized and stock added to inventory",
+      message: "Procurement finalized and locked. Products placed in Product Holding Stage. Procurement Receipt generated.",
       data: {
         delivery_id: parseInt(delivery_id),
-        accepted_quantity_kg: acceptedQty,
-        wastage_quantity_kg: wastage,
-        final_procurement_amount: finalAmount,
         procurement_status: "finalized",
-        grade_splits: normalizedSplits,
+        is_procurement_locked: true,
+        holding_status: "holding",
+        payment_status: "unpaid",
+        accepted_quantity_kg: totalAcceptedAcrossItems,
+        wastage_quantity_kg: totalWastageAcrossItems,
+        procurement_receipt_url: `/api/secure-documents/procurement-receipt/${task.delivery_id}`,
       },
     });
   } catch (error) {
     await t.rollback();
     console.error("finalizeProcurement error:", error);
-    return res.status(500).json({ success: false, message: "Internal server error" });
+    return res.status(500).json({ success: false, message: error.message || "Internal server error" });
   }
 };
 

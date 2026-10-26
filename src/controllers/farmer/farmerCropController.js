@@ -75,11 +75,64 @@ exports.getMyCrops = async (req, res) => {
           attributes: ["product_id", "product_name", "unit", "image_url"],
           include: [{ model: db.Category, as: "category", attributes: ["category_id", "category_name"] }],
         },
+        {
+          model: db.PickupDelivery,
+          as: "deliveries",
+          include: [
+            {
+              model: db.ProcurementItem,
+              as: "items",
+              include: [{ model: db.Product, as: "product", attributes: ["product_id", "product_name", "unit", "image_url"] }],
+            },
+            {
+              model: db.SettlementItem,
+              as: "settlement_items",
+              include: [{ model: db.Product, as: "product", attributes: ["product_id", "product_name", "unit"] }],
+            },
+          ],
+        },
       ],
       order: [["created_at", "DESC"]],
     });
 
-    return res.json({ success: true, total: crops.length, data: crops });
+    const formattedCrops = crops.map((crop) => {
+      const c = crop.toJSON();
+      const primaryDelivery = c.deliveries && c.deliveries.length > 0 ? c.deliveries[0] : null;
+      return {
+        ...c,
+        pickup_delivery: primaryDelivery,
+        delivery_id: primaryDelivery?.delivery_id || null,
+        delivery_number: primaryDelivery?.delivery_number || null,
+        delivery_status: primaryDelivery?.status || null,
+        procurement_status: primaryDelivery?.procurement_status || null,
+        procurement_receipt_url: primaryDelivery?.procurement_receipt_filename
+          ? `/api/secure-documents/procurement-receipt/${primaryDelivery.delivery_id}`
+          : null,
+        payment_receipt_url: primaryDelivery?.payment_receipt_filename
+          ? `/api/secure-documents/payment-receipt/${primaryDelivery.delivery_id}`
+          : null,
+        transaction_proof_url: primaryDelivery?.transaction_proof_filename
+          ? `/api/secure-documents/transaction-proof/${primaryDelivery.delivery_id}`
+          : null,
+        holding_status: primaryDelivery?.holding_status || "not_holding",
+        payment_status: (primaryDelivery?.payment_status === "fully_paid" || primaryDelivery?.payment_status === "paid") ? "paid" : (primaryDelivery?.payment_status || "unpaid"),
+        is_procurement_locked: !!primaryDelivery?.is_procurement_locked,
+        is_payment_locked: !!primaryDelivery?.is_payment_locked,
+        total_payable_amount: primaryDelivery?.total_payable_amount || 0,
+        items: primaryDelivery?.items || [],
+        settlement_items: (primaryDelivery?.settlement_items || []).map((si) => {
+          const item = typeof si.toJSON === "function" ? si.toJSON() : si;
+          return {
+            ...item,
+            quantity_kg: parseFloat(item.settled_quantity_kg ?? item.quantity_kg ?? 0),
+            rate_per_kg: parseFloat(item.price_per_kg ?? item.rate_per_kg ?? 0),
+            subtotal: parseFloat(item.total_amount ?? item.subtotal ?? 0),
+          };
+        }),
+      };
+    });
+
+    return res.json({ success: true, total: formattedCrops.length, data: formattedCrops });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
@@ -134,18 +187,69 @@ exports.getCropById = async (req, res) => {
           include: [{ model: db.Category, as: "category" }],
         },
         { model: db.Farmer, as: "farmer", attributes: ["farmer_id", "full_name"] },
+        {
+          model: db.PickupDelivery,
+          as: "deliveries",
+          include: [
+            {
+              model: db.ProcurementItem,
+              as: "items",
+              include: [{ model: db.Product, as: "product", attributes: ["product_id", "product_name", "unit", "image_url"] }],
+            },
+            {
+              model: db.SettlementItem,
+              as: "settlement_items",
+              include: [{ model: db.Product, as: "product", attributes: ["product_id", "product_name", "unit"] }],
+            },
+          ],
+        },
       ],
     });
     if (!crop) return res.status(404).json({ success: false, message: "Crop not found" });
-    return res.json({ success: true, data: crop });
+
+    const c = crop.toJSON();
+    const primaryDelivery = c.deliveries && c.deliveries.length > 0 ? c.deliveries[0] : null;
+    const formatted = {
+      ...c,
+      pickup_delivery: primaryDelivery,
+      delivery_id: primaryDelivery?.delivery_id || null,
+      delivery_number: primaryDelivery?.delivery_number || null,
+      delivery_status: primaryDelivery?.status || null,
+      procurement_status: primaryDelivery?.procurement_status || null,
+      procurement_receipt_url: primaryDelivery?.procurement_receipt_filename
+        ? `/api/secure-documents/procurement-receipt/${primaryDelivery.delivery_id}`
+        : null,
+      payment_receipt_url: primaryDelivery?.payment_receipt_filename
+        ? `/api/secure-documents/payment-receipt/${primaryDelivery.delivery_id}`
+        : null,
+      transaction_proof_url: primaryDelivery?.transaction_proof_filename
+        ? `/api/secure-documents/transaction-proof/${primaryDelivery.delivery_id}`
+        : null,
+      holding_status: primaryDelivery?.holding_status || "not_holding",
+      payment_status: (primaryDelivery?.payment_status === "fully_paid" || primaryDelivery?.payment_status === "paid") ? "paid" : (primaryDelivery?.payment_status || "unpaid"),
+      is_procurement_locked: !!primaryDelivery?.is_procurement_locked,
+      is_payment_locked: !!primaryDelivery?.is_payment_locked,
+      total_payable_amount: primaryDelivery?.total_payable_amount || 0,
+      items: primaryDelivery?.items || [],
+      settlement_items: (primaryDelivery?.settlement_items || []).map((si) => {
+        const item = typeof si.toJSON === "function" ? si.toJSON() : si;
+        return {
+          ...item,
+          quantity_kg: parseFloat(item.settled_quantity_kg ?? item.quantity_kg ?? 0),
+          rate_per_kg: parseFloat(item.price_per_kg ?? item.rate_per_kg ?? 0),
+          subtotal: parseFloat(item.total_amount ?? item.subtotal ?? 0),
+        };
+      }),
+    };
+
+    return res.json({ success: true, data: formatted });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
 };
 
 // ─── POST /farmer-crops ────────────────────────────────────────
-// multipart/form-data — crop_photos (up to 3), product_id, quantity_kg,
-// expected_price_per_kg, grade, available_date, remarks
+// Supports multi-product items or legacy single product payload
 exports.addCrop = async (req, res) => {
   const t = await db.sequelize.transaction();
   try {
@@ -158,30 +262,52 @@ exports.addCrop = async (req, res) => {
       return res.status(404).json({ success: false, message: "Farmer profile not found" });
     }
 
-    const {
-      product_id,
-      quantity_kg,
-      expected_price_per_kg,
-      grade,
-      harvest_date,
-      remarks,
-    } = req.body;
-
-    // Validate grade
-    const allowedGrades = ["A", "B", "C"];
-    if (grade && !allowedGrades.includes(grade)) {
-      await t.rollback();
-      return res.status(400).json({
-        success: false,
-        message: `Invalid grade. Allowed values: ${allowedGrades.join(", ")}`,
-      });
+    let parsedItems = [];
+    if (req.body.items) {
+      try {
+        parsedItems = typeof req.body.items === "string" ? JSON.parse(req.body.items) : req.body.items;
+      } catch (e) {
+        await t.rollback();
+        return res.status(400).json({ success: false, message: "Invalid items JSON format" });
+      }
     }
 
-    // Validate product exists
-    const product = await db.Product.findByPk(product_id, { transaction: t });
-    if (!product) {
-      await t.rollback();
-      return res.status(404).json({ success: false, message: "Product not found" });
+    // If items array is not provided, fall back to legacy single crop fields
+    if (!Array.isArray(parsedItems) || parsedItems.length === 0) {
+      parsedItems = [{
+        product_id: req.body.product_id,
+        quantity_kg: req.body.quantity_kg,
+        expected_price_per_kg: req.body.expected_price_per_kg,
+        grade: req.body.grade || "A",
+        remarks: req.body.remarks,
+      }];
+    }
+
+    const allowedGrades = ["A", "B", "C"];
+    let totalQuantity = 0;
+    for (const item of parsedItems) {
+      if (!item.product_id) {
+        await t.rollback();
+        return res.status(400).json({ success: false, message: "Each item must have a valid product_id" });
+      }
+      const qty = parseFloat(item.quantity_kg);
+      if (isNaN(qty) || qty <= 0) {
+        await t.rollback();
+        return res.status(400).json({ success: false, message: "Each item must have a positive quantity_kg" });
+      }
+      totalQuantity += qty;
+      if (item.grade && !allowedGrades.includes(item.grade)) {
+        await t.rollback();
+        return res.status(400).json({
+          success: false,
+          message: `Invalid grade '${item.grade}'. Allowed: ${allowedGrades.join(", ")}`,
+        });
+      }
+      const product = await db.Product.findByPk(item.product_id, { transaction: t });
+      if (!product) {
+        await t.rollback();
+        return res.status(404).json({ success: false, message: `Product ID ${item.product_id} not found` });
+      }
     }
 
     // Build photo URLs (up to 3)
@@ -195,15 +321,16 @@ exports.addCrop = async (req, res) => {
       );
     }
 
+    const primaryItem = parsedItems[0];
     const crop = await db.FarmerCrop.create({
       farmer_id:             farmer.farmer_id,
       segment_id:            req.body.segment_id || null,
-      product_id,
-      quantity_kg,
-      expected_price_per_kg,
-      grade:                 grade || "A",
-      harvest_date:          harvest_date || null,
-      remarks:               remarks || null,
+      product_id:            primaryItem.product_id,
+      quantity_kg:           totalQuantity,
+      expected_price_per_kg: primaryItem.expected_price_per_kg || null,
+      grade:                 primaryItem.grade || "A",
+      harvest_date:          req.body.harvest_date || null,
+      remarks:               req.body.remarks || primaryItem.remarks || null,
       status:                "available",
       is_ready:              true,
       crop_photo_url:        crop_photo_urls.length > 0 ? JSON.stringify(crop_photo_urls) : null,
@@ -227,31 +354,44 @@ exports.addCrop = async (req, res) => {
     const sequence = String(count + 1).padStart(4, "0");
     const delivery_number = `PKP-${datePart}-${sequence}`;
 
-    // Create matching unassigned PickupDelivery record
     const pickupTask = await db.PickupDelivery.create({
       delivery_number,
       delivery_type: "pickup",
       farmer_id: farmer.farmer_id,
       crop_id: crop.crop_id,
-      delivery_person_id: null, // unassigned
+      delivery_person_id: null,
       pickup_address: farmer.location_address || "N/A",
       pickup_contact_name: farmer.full_name,
       pickup_contact_number: req.user.mobile_number,
       pickup_latitude: farmer.latitude || null,
       pickup_longitude: farmer.longitude || null,
-      scheduled_date: harvest_date || null,
-      expected_quantity_kg: quantity_kg,
-      delivery_notes: remarks || null,
-      status: "assigned", // Default active task status in schema
+      scheduled_date: req.body.harvest_date || null,
+      expected_quantity_kg: totalQuantity,
+      delivery_notes: req.body.remarks || null,
+      status: "requested",
+      holding_status: "not_holding",
+      payment_status: "unpaid",
     }, { transaction: t });
+
+    // Insert ProcurementItem records
+    for (const item of parsedItems) {
+      await db.ProcurementItem.create({
+        delivery_id: pickupTask.delivery_id,
+        product_id: item.product_id,
+        requested_quantity_kg: parseFloat(item.quantity_kg),
+        expected_price_per_kg: item.expected_price_per_kg ? parseFloat(item.expected_price_per_kg) : null,
+        grade: item.grade || "A",
+        status: "requested",
+      }, { transaction: t });
+    }
 
     // Log status history
     await db.DeliveryStatusHistory.create({
       delivery_id: pickupTask.delivery_id,
       old_status: null,
-      new_status: "assigned",
+      new_status: "requested",
       changed_by: req.user.user_id,
-      remarks: "Pickup request submitted by farmer",
+      remarks: `Pickup request submitted with ${parsedItems.length} product(s)`,
     }, { transaction: t });
 
     await t.commit();
@@ -266,7 +406,9 @@ exports.addCrop = async (req, res) => {
           delivery_id: pickupTask.delivery_id,
           delivery_number: pickupTask.delivery_number,
           status: pickupTask.status,
-        }
+          expected_quantity_kg: totalQuantity,
+          items_count: parsedItems.length,
+        },
       },
     });
   } catch (err) {

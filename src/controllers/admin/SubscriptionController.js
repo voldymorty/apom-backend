@@ -15,6 +15,7 @@ exports.listSubscriptions = async (req, res) => {
       limit = 20,
       status,
       plan_type,
+      farmer_id,
       search,
       sort_by = "created_at",
       order = "desc",
@@ -31,6 +32,7 @@ exports.listSubscriptions = async (req, res) => {
     const where = {};
     if (status) where.status = status;
     if (plan_type) where.plan_type = plan_type;
+    if (farmer_id) where.farmer_id = farmer_id;
 
     const farmerInclude = {
       model: Farmer,

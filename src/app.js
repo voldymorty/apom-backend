@@ -57,6 +57,8 @@ app.use("/api/admin/audit-logs", require("./routes/admin/PayoutRoutes"));
 app.use("/api/admin/notifications", require("./routes/admin/NotificationRoutes"));
 app.use("/api/admin/subscriptions", require("./routes/admin/SubscriptionRoutes"));
 app.use("/api/admin/subscription-plans", require("./routes/admin/SubscriptionPlanRoutes"));
+app.use("/api/admin/settlements", require("./routes/admin/SettlementRoutes"));
+app.use("/api/admin/product-holding", require("./routes/admin/ProductHoldingRoutes"));
 
 // ── Farmer ────────────────────────────────────────────────────
 app.use("/api/auth",           require("./routes/farmer/authRoutes"));
@@ -86,6 +88,7 @@ app.use("/api/delivery",          require("./routes/delivery/profileRoutes"));
 
 // ── Common ────────────────────────────────────────────────────
 app.use("/api/location", require("./routes/common/locationRoutes"));
+app.use("/api/secure-documents", require("./routes/secureDocumentRoutes"));
 
 // ─── Root ──────────────────────────────────────────────────────
 app.get("/", (req, res) => {

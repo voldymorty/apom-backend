@@ -306,6 +306,7 @@ exports.updateDeliveryPersonnel = async (req, res) => {
       mobile_number,
       email,
       is_verified,
+      password,
     } = req.body;
 
     // Check vehicle_number uniqueness if being changed
@@ -314,6 +315,17 @@ exports.updateDeliveryPersonnel = async (req, res) => {
       if (existing) {
         return res.status(409).json({ success: false, message: "Vehicle number already in use" });
       }
+    }
+
+    if (password !== undefined && password !== "") {
+      if (typeof password !== "string" || password.length < 8) {
+        return res.status(400).json({
+          success: false,
+          message: "Password must be at least 8 characters.",
+        });
+      }
+
+      userUpdates.password_hash = await bcrypt.hash(password, 10);
     }
 
     // Check license_number uniqueness if being changed

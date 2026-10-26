@@ -55,6 +55,30 @@ const injectVirtualCropForDelivery = async (taskJson) => {
           .join(", "),
       },
     };
+  } else if (
+    taskJson &&
+    taskJson.delivery_type === "pickup" &&
+    Array.isArray(taskJson.items) &&
+    taskJson.items.length > 0
+  ) {
+    const names = taskJson.items
+      .map(
+        (item) =>
+          `${item.product?.product_name || "Product"} (${item.requested_quantity_kg || item.collected_quantity_kg || 0}kg)`
+      )
+      .join(", ");
+    if (!taskJson.crop) {
+      taskJson.crop = {
+        crop_id: 0,
+        quantity_kg: taskJson.expected_quantity_kg,
+        product: { product_name: names },
+      };
+    } else if (taskJson.items.length > 1) {
+      taskJson.crop.product = {
+        ...(taskJson.crop.product || {}),
+        product_name: names,
+      };
+    }
   }
   return taskJson;
 };
@@ -84,6 +108,14 @@ const taskListInclude = [
     model: db.Order,
     as: "order",
     attributes: ["order_number", "order_status"],
+  },
+  {
+    model: db.ProcurementItem,
+    as: "items",
+    include: [
+      { model: db.Product, as: "product", attributes: ["product_name", "unit"] },
+    ],
+    required: false,
   },
 ];
 
@@ -167,6 +199,12 @@ exports.getTaskById = async (req, res) => {
           include: [{ model: db.Product, as: "product" }],
         },
         { model: db.Order, as: "order" },
+        {
+          model: db.ProcurementItem,
+          as: "items",
+          include: [{ model: db.Product, as: "product" }],
+          required: false,
+        },
         {
           model: db.DeliveryStatusHistory,
           as: "status_history",
@@ -366,20 +404,35 @@ exports.verifyTaskOtp = async (req, res) => {
     if (task.otp_code !== String(otp_code))
       return res.status(400).json({ success: false, message: "Invalid OTP. Please try again." });
 
+    let totalCollected = 0;
+    let submittedItems = [];
+    if (req.body.items) {
+      try {
+        submittedItems = typeof req.body.items === "string" ? JSON.parse(req.body.items) : req.body.items;
+      } catch (_) {}
+    }
+
     if (isPickup) {
-      const qty = parseFloat(actual_quantity_kg);
-      const amount = parseFloat(procurement_amount);
-      if (!actual_quantity_kg || isNaN(qty) || qty <= 0) {
-        return res.status(400).json({
-          success: false,
-          message: "actual_quantity_kg is required and must be greater than 0 for pickup tasks",
-        });
-      }
-      if (!procurement_amount || isNaN(amount) || amount <= 0) {
-        return res.status(400).json({
-          success: false,
-          message: "procurement_amount is required and must be greater than 0 for pickup tasks",
-        });
+      if (Array.isArray(submittedItems) && submittedItems.length > 0) {
+        for (const it of submittedItems) {
+          const qty = parseFloat(it.collected_quantity_kg);
+          if (isNaN(qty) || qty < 0) {
+            return res.status(400).json({
+              success: false,
+              message: `Valid collected_quantity_kg is required for item #${it.item_id}`,
+            });
+          }
+          totalCollected += qty;
+        }
+      } else {
+        const qty = parseFloat(actual_quantity_kg);
+        if (!actual_quantity_kg || isNaN(qty) || qty <= 0) {
+          return res.status(400).json({
+            success: false,
+            message: "actual_quantity_kg is required and must be greater than 0 for pickup tasks",
+          });
+        }
+        totalCollected = qty;
       }
     }
 
@@ -393,13 +446,12 @@ exports.verifyTaskOtp = async (req, res) => {
     };
 
     if (isPickup) {
-      const qty = parseFloat(actual_quantity_kg);
-      const amount = parseFloat(procurement_amount);
-      updatePayload.actual_quantity_kg = qty;
-      updatePayload.procurement_amount = amount;
-      updatePayload.procurement_price_per_kg = parseFloat((amount / qty).toFixed(2));
+      updatePayload.actual_quantity_kg = totalCollected;
       updatePayload.procurement_submitted_at = now;
       updatePayload.procurement_status = "pending_review";
+      // Pricing is strictly removed from delivery app
+      updatePayload.procurement_amount = null;
+      updatePayload.procurement_price_per_kg = null;
     }
 
     const transaction = await db.sequelize.transaction();

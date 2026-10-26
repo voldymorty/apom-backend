@@ -13,6 +13,9 @@ const {
   FarmerEarning,
   FarmerBankDetails,
   LandSegment,
+  PickupDelivery,
+  ProcurementItem,
+  SettlementItem,
 } = db;
 
 // ─────────────────────────────────────────────
@@ -283,20 +286,71 @@ exports.getFarmerCrops = async (req, res) => {
           attributes: [
             "product_id",
             "product_name",
+            "unit",
+            "image_url",
           ],
           include: [
             { model: Category, as: "category", attributes: ["category_id", "category_name"] },
           ],
           required: false,
-        },        
+        },
+        {
+          model: PickupDelivery,
+          as: "deliveries",
+          include: [
+            {
+              model: ProcurementItem,
+              as: "items",
+              include: [
+                {
+                  model: Product,
+                  as: "product",
+                  attributes: ["product_id", "product_name", "unit", "image_url"],
+                  include: [{ model: Category, as: "category", attributes: ["category_id", "category_name"] }],
+                },
+              ],
+            },
+            {
+              model: SettlementItem,
+              as: "settlement_items",
+              include: [
+                {
+                  model: Product,
+                  as: "product",
+                  attributes: ["product_id", "product_name", "unit"],
+                },
+              ],
+            },
+          ],
+        },
       ],
       order: [["created_at", "DESC"]],
+    });
+
+    const formattedCrops = crops.map((crop) => {
+      const c = crop.toJSON();
+      const primaryDelivery = c.deliveries && c.deliveries.length > 0 ? c.deliveries[0] : null;
+      return {
+        ...c,
+        pickup_delivery: primaryDelivery,
+        delivery_id: primaryDelivery?.delivery_id || null,
+        delivery_number: primaryDelivery?.delivery_number || null,
+        delivery_status: primaryDelivery?.status || null,
+        procurement_status: primaryDelivery?.procurement_status || null,
+        holding_status: primaryDelivery?.holding_status || "not_holding",
+        payment_status: (primaryDelivery?.payment_status === "fully_paid" || primaryDelivery?.payment_status === "paid") ? "paid" : (primaryDelivery?.payment_status || "unpaid"),
+        is_procurement_locked: !!primaryDelivery?.is_procurement_locked,
+        is_payment_locked: !!primaryDelivery?.is_payment_locked,
+        total_payable_amount: primaryDelivery?.total_payable_amount || 0,
+        items: primaryDelivery?.items || [],
+        settlement_items: primaryDelivery?.settlement_items || [],
+      };
     });
 
     return res.status(200).json({
       success: true,
       message: "Farmer crops fetched successfully",
-      data: { crops },
+      data: { crops: formattedCrops },
     });
   } catch (error) {
     console.error("getFarmerCrops error:", error);

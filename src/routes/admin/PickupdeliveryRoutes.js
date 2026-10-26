@@ -178,8 +178,8 @@ router.post("/", ctrl.createPickupDelivery);
  *         name: status
  *         schema:
  *           type: string
- *           enum: [assigned, accepted, in_transit, reached, completed, failed, cancelled]
- *           example: assigned
+ *           enum: [requested, assigned, accepted, in_transit, reached, completed, failed, cancelled]
+ *           example: requested
  *       - in: query
  *         name: delivery_person_id
  *         schema:

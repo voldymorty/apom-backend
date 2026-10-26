@@ -154,7 +154,7 @@ exports.getDashboard = async (req, res) => {
         where: {
           farmer_id: farmer.farmer_id,
           delivery_type: "pickup",
-          status: { [Op.in]: ["assigned", "accepted", "in_transit", "reached"] },
+          status: { [Op.in]: ["requested", "assigned", "accepted", "in_transit", "reached"] },
         },
       }),
       db.PickupDelivery.sum("actual_quantity_kg", {
@@ -163,6 +163,7 @@ exports.getDashboard = async (req, res) => {
       db.FarmerEarning.sum("net_amount", {
         where: {
           farmer_id: farmer.farmer_id,
+          payment_status: "paid",
           created_at: {
             [Op.gte]: new Date(new Date().getFullYear(), currentMonth - 1, 1),
             [Op.lte]: new Date(new Date().getFullYear(), currentMonth, 0),
@@ -173,6 +174,7 @@ exports.getDashboard = async (req, res) => {
       db.FarmerEarning.sum("net_amount", {
         where: {
           farmer_id: farmer.farmer_id,
+          payment_status: "paid",
         },
       }),
     ]);

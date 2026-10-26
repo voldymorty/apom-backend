@@ -94,7 +94,7 @@ router.post("/create-first-admin", createFirstAdmin);
  *             properties:
  *               mobile_number:
  *                 type: string
- *                 example: "9688844421"
+ *                 example: "9876543210"
  *               password:
  *                 type: string
  *                 example: "sudha007"
