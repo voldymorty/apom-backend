@@ -51,6 +51,23 @@ db.sequelize.sync()
       // Ignore if column already exists
     }
 
+    try {
+      // Ensure subscription_plans allows multiple inactive plans for the same plan_type and duration
+      const [indexes] = await db.sequelize.query(`SHOW INDEX FROM subscription_plans`);
+      const uniqueIndexes = indexes.filter(
+        (idx) =>
+          idx.Key_name !== "PRIMARY" &&
+          (idx.Non_unique === 0 || idx.Non_unique === "0") &&
+          (idx.Column_name === "plan_type" || idx.Column_name === "duration")
+      );
+      const uniqueKeyNames = [...new Set(uniqueIndexes.map((idx) => idx.Key_name))];
+      for (const keyName of uniqueKeyNames) {
+        await db.sequelize.query(`ALTER TABLE subscription_plans DROP INDEX \`${keyName}\``);
+      }
+    } catch (e) {
+      // Ignore if table does not exist yet or index already dropped
+    }
+
     server.listen(PORT, () => {
       console.log(`🚀 Server running at http://localhost:${PORT}`);
       console.log(`🚀 Swagger docs at http://localhost:${PORT}/api-docs`);

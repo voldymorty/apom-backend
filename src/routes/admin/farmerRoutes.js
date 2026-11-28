@@ -878,6 +878,14 @@ router.patch("/:farmer_id", ctrl.updateFarmer);
  *         description: Internal server error
  */
 router.get("/:farmer_id/land", ctrl.getFarmerLand);
+router.post("/:farmer_id/land", ctrl.createFarmerLandSegment);
+router.put("/:farmer_id/land/:segment_id", ctrl.updateFarmerLandSegment);
+router.delete("/:farmer_id/land/:segment_id", ctrl.deleteFarmerLandSegment);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PATCH /admin/farmers/:farmer_id - Update farmer profile
+// ─────────────────────────────────────────────────────────────────────────────
+router.patch("/:farmer_id", ctrl.updateFarmer);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PATCH /admin/farmers/:farmer_id/activate

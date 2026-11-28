@@ -1,9 +1,9 @@
 const { DataTypes } = require("sequelize");
 const sequelize = require("../config/database");
 
-// Admin-editable pricing catalogue: one row per (plan_type, duration) combination.
-// Seeded with Basic/Premium × Monthly/Quarterly/Annual at setup time; admin can
-// update prices later via the admin panel without a code change.
+// Admin-editable pricing catalogue: rows per (plan_type, duration) combination.
+// Multiple historical/inactive plans can exist, but only one active plan per
+// (plan_type, duration) is active at a time.
 const SubscriptionPlan = sequelize.define(
   "SubscriptionPlan",
   {
@@ -49,7 +49,6 @@ const SubscriptionPlan = sequelize.define(
     indexes: [
       {
         name: "idx_plan_type_duration",
-        unique: true,
         fields: ["plan_type", "duration"],
       },
     ],

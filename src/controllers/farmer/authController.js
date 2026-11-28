@@ -60,11 +60,21 @@ exports.sendOtp = async (req, res) => {
       where: { mobile_number },
     });
 
-    if (existingUser && existingUser.role !== role) {
-      return res.status(403).json({
-        success: false,
-        message: `This mobile number is already registered as '${existingUser.role}'.`,
-      });
+    if (existingUser) {
+      if (existingUser.role !== role) {
+        return res.status(403).json({
+          success: false,
+          message: `This mobile number is already registered as '${existingUser.role}'.`,
+        });
+      }
+
+      if (!existingUser.is_active) {
+        return res.status(403).json({
+          success: false,
+          account_deactivated: true,
+          message: "Your account has been deactivated. Access is restricted. Please contact administrator.",
+        });
+      }
     }
 
     await db.OtpVerification.update(
@@ -101,20 +111,7 @@ exports.verifyOtp = async (req, res) => {
       where: { mobile_number, otp_code, is_verified: false },
     });
 
-    // if (!otpRecord) {
-    //   return res.status(400).json({ success: false, message: "Invalid OTP" });
-    // }
-
-    // if (new Date() > otpRecord.expires_at) {
-    //   return res.status(400).json({ success: false, message: "OTP has expired. Please request a new one." });
-    // }
-
-    // await otpRecord.update({ is_verified: true, verified_at: new Date() });
-
     // ─── Reviewer OTP bypass (Play Store / App Store review access only) ───
-    // Scoped to a whitelist of reviewer numbers set via env var, e.g.:
-    // REVIEWER_MOBILE_NUMBERS=9999999999,8888888888
-    // REVIEWER_OTP_CODE=123456
     const reviewerNumbers = (process.env.REVIEWER_MOBILE_NUMBERS || "")
       .split(",")
       .map((n) => n.trim())
@@ -136,14 +133,11 @@ exports.verifyOtp = async (req, res) => {
       await otpRecord.update({ is_verified: true, verified_at: new Date() });
     }
 
-    // end
-
     let [user, created] = await db.User.findOrCreate({
       where: { mobile_number },
       defaults: {
         mobile_number,
-        // role: otpRecord.role,
-        role: isBypass ? "farmer" : otpRecord.role, // remove in prod
+        role: isBypass ? "farmer" : otpRecord.role,
         password_hash: null,
         is_verified: true,
         last_login: new Date(),
@@ -152,6 +146,14 @@ exports.verifyOtp = async (req, res) => {
     });
 
     if (!created) {
+      if (!user.is_active) {
+        return res.status(403).json({
+          success: false,
+          account_deactivated: true,
+          message: "Your account has been deactivated. Access is restricted. Please contact administrator.",
+        });
+      }
+
       await user.update({
         last_login: new Date(),
         is_verified: true,

@@ -53,7 +53,7 @@ router.get("/", ctrl.listPlans);
  *       400:
  *         description: Validation error
  *       409:
- *         description: A plan for that plan_type/duration already exists
+ *         description: An active plan for that plan_type/duration already exists
  */
 router.post("/", ctrl.createPlan);
 

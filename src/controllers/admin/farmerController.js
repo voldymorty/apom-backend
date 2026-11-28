@@ -139,6 +139,7 @@ exports.listFarmers = async (req, res) => {
           email:             f.user?.email,
           is_active:         f.user?.is_active,
           is_verified:       f.user?.is_verified,
+          has_aadhar_document: Boolean(f.aadhar_document_filename),
           farm_name:         f.farm_name,
           location_address:  f.location_address,
           state:             f.state_info,
@@ -224,6 +225,14 @@ exports.getFarmerById = async (req, res) => {
         is_verified: farmer.user?.is_verified,
         profile_complete: farmer.user?.profile_complete,
         aadhar_number: maskAadhar(farmer.aadhar_number),
+        masked_aadhar_number: maskAadhar(farmer.aadhar_number),
+        has_aadhar_document: Boolean(farmer.aadhar_document_filename),
+        aadhar_document_url: farmer.aadhar_document_filename
+            ? `/api/secure-documents/aadhaar/${farmer.aadhar_document_filename}`
+            : null,
+        aadhar_document_filename: farmer.aadhar_document_filename,
+        aadhar_document_uploaded_at: farmer.aadhar_document_uploaded_at,
+        aadhar_document_mimetype: farmer.aadhar_document_mimetype,
         farm_name: farmer.farm_name,
         location_address: farmer.location_address,
         state: farmer.state_info,
@@ -498,43 +507,281 @@ exports.getFarmerLand = async (req, res) => {
 
     const segments = await LandSegment.findAll({
       where: { farmer_id },
+      include: [
+        {
+          model: Product,
+          as: "product",
+          attributes: ["product_id", "product_name", "unit"],
+          include: [
+            { model: Category, as: "category", attributes: ["category_id", "category_name"] },
+          ],
+          required: false,
+        },
+      ],
       order: [["created_at", "DESC"]],
     });
+
+    const allocatedSum = (await LandSegment.sum("area_value", { where: { farmer_id } })) || 0;
+    const totalLand = parseFloat(farmer.total_land) || 0;
+    const availableLand = Math.max(0, totalLand - allocatedSum);
 
     return res.status(200).json({
       success: true,
       message: "Farmer land segments fetched successfully",
-      data: { segments },
+      data: {
+        summary: {
+          total_land: totalLand,
+          land_unit: farmer.land_unit,
+          allocated_land: allocatedSum,
+          available_land: availableLand,
+          total_segments: segments.length,
+        },
+        segments,
+      },
     });
-
   } catch (error) {
     console.error("getFarmerLand error:", error);
     return res.status(500).json({ success: false, message: "Internal server error" });
   }
 };
 
-exports.getFarmerLand = async (req, res) => {
+// ─────────────────────────────────────────────
+// POST /admin/farmers/:farmer_id/land
+// Create a new land segment for a farmer
+// ─────────────────────────────────────────────
+exports.createFarmerLandSegment = async (req, res) => {
   try {
     const { farmer_id } = req.params;
 
-    console.log("REQUEST farmer_id:", farmer_id);
-
     const farmer = await Farmer.findByPk(farmer_id);
-    console.log("FARMER:", farmer?.toJSON());
+    if (!farmer) {
+      return res.status(404).json({ success: false, message: "Farmer not found" });
+    }
 
-    const segments = await LandSegment.findAll({
-      where: { farmer_id },
-      order: [["created_at", "DESC"]],
+    const {
+      product_id,
+      crop_name,
+      area_value,
+      area_unit,
+      plantation_date,
+      harvesting_date,
+      status = "active",
+      expected_yield_value,
+      expected_yield_unit = "kg",
+    } = req.body;
+
+    const parsedArea = parseFloat(area_value);
+    if (!(parsedArea > 0)) {
+      return res.status(400).json({ success: false, message: "Area value must be a positive number" });
+    }
+
+    let finalCropName = (crop_name || "").trim();
+    let productId = null;
+
+    if (product_id) {
+      const product = await Product.findByPk(product_id);
+      if (!product) {
+        return res.status(400).json({ success: false, message: "Selected product does not exist" });
+      }
+      productId = product.product_id;
+      finalCropName = product.product_name;
+    }
+
+    if (!finalCropName) {
+      return res.status(400).json({ success: false, message: "Crop name or valid product is required" });
+    }
+
+    if (!plantation_date || !harvesting_date) {
+      return res.status(400).json({ success: false, message: "Plantation and harvesting dates are required" });
+    }
+
+    // Check against total land
+    const existingSum = (await LandSegment.sum("area_value", { where: { farmer_id } })) || 0;
+    const projected = existingSum + parsedArea;
+    const totalLand = parseFloat(farmer.total_land);
+
+    if (projected - totalLand > 0.01) {
+      return res.status(400).json({
+        success: false,
+        message: `Allocated land (${projected.toFixed(2)}) cannot exceed farmer total land (${totalLand.toFixed(2)})`,
+      });
+    }
+
+    const segment = await LandSegment.create({
+      farmer_id,
+      product_id: productId,
+      crop_name: finalCropName,
+      area_value: parsedArea,
+      area_unit: area_unit || farmer.land_unit,
+      plantation_date,
+      harvesting_date,
+      status: ["active", "fallow", "harvested"].includes(status) ? status : "active",
+      expected_yield_value: expected_yield_value != null && expected_yield_value !== "" ? parseFloat(expected_yield_value) : null,
+      expected_yield_unit: ["kg", "ton"].includes(expected_yield_unit) ? expected_yield_unit : "kg",
     });
 
-    console.log("SEGMENTS COUNT:", segments.length);
+    const updatedSum = (await LandSegment.sum("area_value", { where: { farmer_id } })) || 0;
+    await farmer.update({
+      allocated_land: updatedSum,
+      available_land: Math.max(0, totalLand - updatedSum),
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "Land segment created successfully",
+      data: { segment },
+    });
+  } catch (error) {
+    console.error("createFarmerLandSegment error:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+// ─────────────────────────────────────────────
+// PUT /admin/farmers/:farmer_id/land/:segment_id
+// Update an existing land segment
+// ─────────────────────────────────────────────
+exports.updateFarmerLandSegment = async (req, res) => {
+  try {
+    const { farmer_id, segment_id } = req.params;
+
+    const farmer = await Farmer.findByPk(farmer_id);
+    if (!farmer) {
+      return res.status(404).json({ success: false, message: "Farmer not found" });
+    }
+
+    const segment = await LandSegment.findOne({
+      where: { segment_id, farmer_id },
+    });
+    if (!segment) {
+      return res.status(404).json({ success: false, message: "Land segment not found for this farmer" });
+    }
+
+    const {
+      product_id,
+      crop_name,
+      area_value,
+      area_unit,
+      plantation_date,
+      harvesting_date,
+      status,
+      expected_yield_value,
+      expected_yield_unit,
+    } = req.body;
+
+    const segmentUpdates = {};
+
+    if (area_value !== undefined) {
+      const parsedArea = parseFloat(area_value);
+      if (!(parsedArea > 0)) {
+        return res.status(400).json({ success: false, message: "Area value must be a positive number" });
+      }
+
+      // Check sum excluding this segment
+      const otherSum = (await LandSegment.sum("area_value", {
+        where: { farmer_id, segment_id: { [Op.ne]: segment_id } },
+      })) || 0;
+      const projected = otherSum + parsedArea;
+      const totalLand = parseFloat(farmer.total_land);
+
+      if (projected - totalLand > 0.01) {
+        return res.status(400).json({
+          success: false,
+          message: `Allocated land (${projected.toFixed(2)}) cannot exceed farmer total land (${totalLand.toFixed(2)})`,
+        });
+      }
+
+      segmentUpdates.area_value = parsedArea;
+    }
+
+    if (product_id !== undefined) {
+      if (product_id) {
+        const product = await Product.findByPk(product_id);
+        if (!product) {
+          return res.status(400).json({ success: false, message: "Selected product does not exist" });
+        }
+        segmentUpdates.product_id = product.product_id;
+        segmentUpdates.crop_name = product.product_name;
+      } else {
+        segmentUpdates.product_id = null;
+      }
+    }
+
+    if (crop_name !== undefined && !segmentUpdates.crop_name) {
+      segmentUpdates.crop_name = crop_name.trim();
+    }
+
+    if (area_unit !== undefined) segmentUpdates.area_unit = area_unit;
+    if (plantation_date !== undefined) segmentUpdates.plantation_date = plantation_date;
+    if (harvesting_date !== undefined) segmentUpdates.harvesting_date = harvesting_date;
+    if (status !== undefined && ["active", "fallow", "harvested"].includes(status)) {
+      segmentUpdates.status = status;
+    }
+    if (expected_yield_value !== undefined) {
+      segmentUpdates.expected_yield_value = expected_yield_value != null && expected_yield_value !== "" ? parseFloat(expected_yield_value) : null;
+    }
+    if (expected_yield_unit !== undefined && ["kg", "ton"].includes(expected_yield_unit)) {
+      segmentUpdates.expected_yield_unit = expected_yield_unit;
+    }
+
+    await segment.update(segmentUpdates);
+
+    // Sync farmer allocated & available land
+    const updatedSum = (await LandSegment.sum("area_value", { where: { farmer_id } })) || 0;
+    const totalLand = parseFloat(farmer.total_land);
+    await farmer.update({
+      allocated_land: updatedSum,
+      available_land: Math.max(0, totalLand - updatedSum),
+    });
 
     return res.status(200).json({
       success: true,
-      data: { segments },
+      message: "Land segment updated successfully",
+      data: { segment },
     });
   } catch (error) {
-    console.error(error);
+    console.error("updateFarmerLandSegment error:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+// ─────────────────────────────────────────────
+// DELETE /admin/farmers/:farmer_id/land/:segment_id
+// Delete a land segment
+// ─────────────────────────────────────────────
+exports.deleteFarmerLandSegment = async (req, res) => {
+  try {
+    const { farmer_id, segment_id } = req.params;
+
+    const farmer = await Farmer.findByPk(farmer_id);
+    if (!farmer) {
+      return res.status(404).json({ success: false, message: "Farmer not found" });
+    }
+
+    const segment = await LandSegment.findOne({
+      where: { segment_id, farmer_id },
+    });
+    if (!segment) {
+      return res.status(404).json({ success: false, message: "Land segment not found for this farmer" });
+    }
+
+    await segment.destroy();
+
+    // Sync farmer allocated & available land
+    const updatedSum = (await LandSegment.sum("area_value", { where: { farmer_id } })) || 0;
+    const totalLand = parseFloat(farmer.total_land);
+    await farmer.update({
+      allocated_land: updatedSum,
+      available_land: Math.max(0, totalLand - updatedSum),
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Land segment deleted successfully",
+    });
+  } catch (error) {
+    console.error("deleteFarmerLandSegment error:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
   }
 };
 
@@ -558,6 +805,7 @@ exports.updateFarmer = async (req, res) => {
       // Farmer table fields
       full_name,
       farm_name,
+      aadhar_number,
       location_address,
       state_id,
       district_id,
@@ -569,27 +817,95 @@ exports.updateFarmer = async (req, res) => {
       land_unit,
       // User table fields
       email,
+      mobile_number,
       is_verified,
     } = req.body;
 
     // Update farmers table
     const farmerUpdates = {};
-    if (full_name      !== undefined) farmerUpdates.full_name       = full_name;
-    if (farm_name      !== undefined) farmerUpdates.farm_name       = farm_name;
-    if (location_address !== undefined) farmerUpdates.location_address = location_address;
-    if (state_id       !== undefined) farmerUpdates.state_id        = state_id;
-    if (district_id    !== undefined) farmerUpdates.district_id     = district_id;
-    if (city_id        !== undefined) farmerUpdates.city_id         = city_id;
-    if (pincode        !== undefined) farmerUpdates.pincode         = pincode;
-    if (latitude       !== undefined) farmerUpdates.latitude        = latitude;
-    if (longitude      !== undefined) farmerUpdates.longitude       = longitude;
-    if (total_land     !== undefined) farmerUpdates.total_land      = total_land;
-    if (land_unit      !== undefined) farmerUpdates.land_unit       = land_unit;
+    if (full_name !== undefined) {
+      if (!full_name.trim()) {
+        return res.status(400).json({ success: false, message: "Full name cannot be empty" });
+      }
+      farmerUpdates.full_name = full_name.trim();
+    }
+    if (farm_name !== undefined) farmerUpdates.farm_name = farm_name ? farm_name.trim() : null;
+    if (location_address !== undefined) farmerUpdates.location_address = location_address.trim();
+    if (state_id !== undefined) farmerUpdates.state_id = state_id ? parseInt(state_id) : null;
+    if (district_id !== undefined) farmerUpdates.district_id = district_id ? parseInt(district_id) : null;
+    if (city_id !== undefined) farmerUpdates.city_id = city_id ? parseInt(city_id) : null;
+    if (pincode !== undefined) farmerUpdates.pincode = pincode ? pincode.trim() : null;
+    if (latitude !== undefined) farmerUpdates.latitude = latitude !== "" && latitude != null ? parseFloat(latitude) : null;
+    if (longitude !== undefined) farmerUpdates.longitude = longitude !== "" && longitude != null ? parseFloat(longitude) : null;
+    if (land_unit !== undefined) farmerUpdates.land_unit = land_unit;
+
+    if (aadhar_number !== undefined) {
+      const cleanAadhar = aadhar_number ? aadhar_number.replace(/\D/g, "") : null;
+      if (cleanAadhar) {
+        if (cleanAadhar.length !== 12) {
+          return res.status(400).json({ success: false, message: "Aadhar number must be 12 digits" });
+        }
+        // Check uniqueness if changed
+        const existingAadhar = await Farmer.findOne({
+          where: {
+            aadhar_number: cleanAadhar,
+            farmer_id: { [Op.ne]: farmer_id },
+          },
+        });
+        if (existingAadhar) {
+          return res.status(400).json({ success: false, message: "Aadhar number is already registered to another farmer" });
+        }
+        farmerUpdates.aadhar_number = cleanAadhar;
+      } else {
+        farmerUpdates.aadhar_number = null;
+      }
+    }
+
+    if (total_land !== undefined) {
+      const parsedTotal = parseFloat(total_land);
+      if (!(parsedTotal > 0)) {
+        return res.status(400).json({ success: false, message: "Total land must be a positive number" });
+      }
+
+      // Check against allocated land
+      const currentAllocated = (await LandSegment.sum("area_value", { where: { farmer_id } })) || 0;
+      if (parsedTotal < currentAllocated) {
+        return res.status(400).json({
+          success: false,
+          message: `Total land (${parsedTotal}) cannot be less than currently allocated land (${currentAllocated})`,
+        });
+      }
+
+      farmerUpdates.total_land = parsedTotal;
+      farmerUpdates.allocated_land = currentAllocated;
+      farmerUpdates.available_land = Math.max(0, parsedTotal - currentAllocated);
+    }
 
     // Update users table
     const userUpdates = {};
-    if (email       !== undefined) userUpdates.email       = email;
-    if (is_verified !== undefined) userUpdates.is_verified = is_verified;
+    if (email !== undefined) userUpdates.email = email ? email.trim() : null;
+    if (is_verified !== undefined) userUpdates.is_verified = Boolean(is_verified);
+
+    if (mobile_number !== undefined) {
+      const cleanMobile = mobile_number ? mobile_number.replace(/\D/g, "") : "";
+      if (cleanMobile.length < 10 || cleanMobile.length > 15) {
+        return res.status(400).json({ success: false, message: "Mobile number must be between 10 and 15 digits" });
+      }
+
+      // Check uniqueness if changed
+      if (cleanMobile !== farmer.user.mobile_number) {
+        const existingUser = await User.findOne({
+          where: {
+            mobile_number: cleanMobile,
+            user_id: { [Op.ne]: farmer.user_id },
+          },
+        });
+        if (existingUser) {
+          return res.status(400).json({ success: false, message: "Mobile number is already registered to another user" });
+        }
+        userUpdates.mobile_number = cleanMobile;
+      }
+    }
 
     if (Object.keys(farmerUpdates).length > 0) {
       await Farmer.update(farmerUpdates, { where: { farmer_id } });
