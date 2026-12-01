@@ -67,6 +67,7 @@ app.use("/api/farmer-crops",   require("./routes/farmer/farmerCropRoutes"));
 app.use("/api/farmer/subscriptions", require("./routes/farmer/subscriptionRoutes"));
 app.use("/api/farmer-land",    require("./routes/farmer/farmerLandRoutes"));
 app.use("/api/farmer/notifications", require("./routes/farmer/notificationRoutes"));
+app.use("/api/farmers/regional-crop-analytics", require("./routes/farmer/regionalCropAnalyticsRoutes"));
 
 // ── Vendor ────────────────────────────────────────────────────
 app.use("/api/vendor/auth",     require("./routes/vendor/authRoutes"));
